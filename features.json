@@ -1,0 +1,29 @@
+[
+  {
+    "id": "P0",
+    "title": "Initial setup",
+    "passes": false,
+    "completedAt": null,
+    "summary": null,
+    "filesModified": [],
+    "details": []
+  },
+  {
+    "id": "P1",
+    "title": "Core feature",
+    "passes": false,
+    "completedAt": null,
+    "summary": null,
+    "filesModified": [],
+    "details": []
+  },
+  {
+    "id": "P2",
+    "title": "Secondary feature",
+    "passes": false,
+    "completedAt": null,
+    "summary": null,
+    "filesModified": [],
+    "details": []
+  }
+]
