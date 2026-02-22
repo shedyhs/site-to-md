@@ -1,8 +1,10 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest'
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { join } from 'node:path'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { mkdtemp, rm, readFile, mkdir } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 
 const exec = promisify(execFile)
 const CLI_PATH = join(import.meta.dirname, '..', 'dist', 'index.js')
@@ -206,6 +208,8 @@ describe('E2E: CLI additional user flows', () => {
     expect(stdout).toContain('-v')
     expect(stdout).toContain('--crawl')
     expect(stdout).toContain('--depth')
+    expect(stdout).toContain('--output')
+    expect(stdout).toContain('-o')
   })
 
   // --- No output on all failures ---
@@ -560,5 +564,230 @@ describe('E2E: Crawl depth 2 and circular links', () => {
     const countB = (stdout.match(/circular-b/g) ?? []).length
     expect(countA).toBe(1)
     expect(countB).toBe(1)
+  })
+})
+
+describe('E2E: --output flag', () => {
+  let server: ReturnType<typeof createServer>
+  let port: number
+  let tmpDir: string
+
+  const articleHtml = (title: string, bodyId: string) => `<!DOCTYPE html>
+<html><head><title>${title}</title></head>
+<body>
+<article>
+  <h1>${title}</h1>
+  <p>This is the first paragraph of ${bodyId}. It contains enough text for Mozilla
+  Readability to confidently identify this as article content worth extracting.
+  We need several sentences to make this work reliably across all test cases.</p>
+  <p>Here is a second paragraph with more content. The Readability algorithm looks at
+  the density of text versus HTML tags to determine what constitutes the main article
+  content on a page. Short snippets may not be detected reliably.</p>
+  <p>A third paragraph ensures we have sufficient content density. This article
+  is intentionally verbose to avoid flaky tests caused by Readability returning null.</p>
+</article>
+</body></html>`
+
+  beforeAll(async () => {
+    server = createServer((req: IncomingMessage, res: ServerResponse) => {
+      const url = req.url ?? '/'
+      res.writeHead(200, { 'Content-Type': 'text/html' })
+      if (url === '/page-a') {
+        res.end(articleHtml('Page A', 'page-a'))
+      } else if (url === '/blog/post') {
+        res.end(articleHtml('Blog Post', 'blog-post'))
+      } else if (url === '/seed') {
+        // seed links to page-a
+        res.end(`<!DOCTYPE html>
+<html><head><title>Seed</title></head>
+<body>
+<nav><a href="/page-a">/page-a</a></nav>
+<article>
+  <h1>Seed</h1>
+  <p>This is the seed page. It contains enough text for Mozilla Readability to extract.
+  We need several sentences to make this work reliably across all test cases.</p>
+  <p>Second paragraph with more content. The Readability algorithm looks at text density
+  to determine article content. Short snippets may not be detected reliably.</p>
+  <p>Third paragraph ensures sufficient content density for reliable detection.</p>
+</article>
+</body></html>`)
+      } else {
+        res.end(articleHtml('Root', 'root'))
+      }
+    })
+    await new Promise<void>((resolve) => server.listen(0, resolve))
+    port = (server.address() as { port: number }).port
+  })
+
+  afterAll(() => server.close())
+
+  beforeEach(async () => {
+    tmpDir = await mkdtemp(join(tmpdir(), 'site-to-md-e2e-output-'))
+  })
+
+  afterEach(async () => {
+    await rm(tmpDir, { recursive: true, force: true })
+  })
+
+  // 1. --output writes file to correct path
+  it('writes file to correct path based on domain and URL path', async () => {
+    const { stderr } = await exec('bun', [
+      'run',
+      CLI_PATH,
+      '--output',
+      tmpDir,
+      `http://localhost:${port}/blog/post`,
+    ])
+    const expectedPath = join(tmpDir, `localhost_${port}`, 'blog', 'post.md')
+    const content = await readFile(expectedPath, 'utf-8')
+    expect(content).toContain('blog-post')
+    expect(stderr).toContain(`Saved: ${expectedPath}`)
+  })
+
+  // 2. --output creates directory structure
+  it('creates intermediate directory structure', async () => {
+    await exec('bun', ['run', CLI_PATH, '--output', tmpDir, `http://localhost:${port}/blog/post`])
+    const expectedPath = join(tmpDir, `localhost_${port}`, 'blog', 'post.md')
+    // If readFile succeeds, directories were created
+    const content = await readFile(expectedPath, 'utf-8')
+    expect(content).toBeTruthy()
+  })
+
+  // 3. --output with --crawl saves multiple pages as separate files
+  it('--output with --crawl saves each page as a separate file', async () => {
+    await exec('bun', [
+      'run',
+      CLI_PATH,
+      '--crawl',
+      '--output',
+      tmpDir,
+      `http://localhost:${port}/seed`,
+    ])
+    const seedPath = join(tmpDir, `localhost_${port}`, 'seed.md')
+    const pageAPath = join(tmpDir, `localhost_${port}`, 'page-a.md')
+    const seedContent = await readFile(seedPath, 'utf-8')
+    const pageAContent = await readFile(pageAPath, 'utf-8')
+    expect(seedContent).toContain('seed page')
+    expect(pageAContent).toContain('page-a')
+  })
+
+  // 4. --output stderr shows saved paths
+  it('prints Saved: <path> to stderr for each file', async () => {
+    const { stderr } = await exec('bun', [
+      'run',
+      CLI_PATH,
+      '--output',
+      tmpDir,
+      `http://localhost:${port}/page-a`,
+    ])
+    expect(stderr).toContain('Saved:')
+    expect(stderr).toContain(`localhost_${port}`)
+    expect(stderr).toContain('page-a.md')
+  })
+
+  // 5. --output produces no stdout
+  it('produces no stdout when writing to files', async () => {
+    const { stdout } = await exec('bun', [
+      'run',
+      CLI_PATH,
+      '--output',
+      tmpDir,
+      `http://localhost:${port}/page-a`,
+    ])
+    expect(stdout).toBe('')
+  })
+
+  // 6. --output exit code on success
+  it('exits 0 when at least one file is written', async () => {
+    const result = await exec('bun', [
+      'run',
+      CLI_PATH,
+      '--output',
+      tmpDir,
+      `http://localhost:${port}/page-a`,
+    ])
+    // No throw = exit 0
+    expect(result).toBeTruthy()
+  })
+
+  // 7. --output exit code on all failures
+  it('exits 1 when no files are written (all URLs fail)', async () => {
+    try {
+      await exec('bun', ['run', CLI_PATH, '--output', tmpDir, 'http://localhost:1/bad'])
+      expect.unreachable('should have exited with non-zero')
+    } catch (err: unknown) {
+      const e = err as { code: number }
+      expect(e.code).toBe(1)
+    }
+  })
+
+  // 8. --output with no value (flag is last argument) errors and exits 1
+  it('errors and exits 1 when --output has no value', async () => {
+    try {
+      await exec('bun', ['run', CLI_PATH, `http://localhost:${port}/page-a`, '--output'])
+      expect.unreachable('should have exited with non-zero')
+    } catch (err: unknown) {
+      const e = err as { stderr: string; code: number }
+      expect(e.stderr).toContain('--output requires a directory path')
+      expect(e.code).toBe(1)
+    }
+  })
+
+  // 9. --output "" (empty string) errors and exits 1
+  it('errors and exits 1 when --output is empty string', async () => {
+    try {
+      await exec('bun', ['run', CLI_PATH, '--output', '', `http://localhost:${port}/page-a`])
+      expect.unreachable('should have exited with non-zero')
+    } catch (err: unknown) {
+      const e = err as { stderr: string; code: number }
+      expect(e.stderr).toContain('--output requires a directory path')
+      expect(e.code).toBe(1)
+    }
+  })
+
+  // 10. --output=<dir> equals form works
+  it('--output=<dir> equals form works correctly', async () => {
+    const { stdout } = await exec('bun', [
+      'run',
+      CLI_PATH,
+      `--output=${tmpDir}`,
+      `http://localhost:${port}/page-a`,
+    ])
+    const expectedPath = join(tmpDir, `localhost_${port}`, 'page-a.md')
+    const content = await readFile(expectedPath, 'utf-8')
+    expect(content).toContain('page-a')
+    expect(stdout).toBe('')
+  })
+
+  // 11. -o short flag works as alias for --output
+  it('-o short flag writes file correctly', async () => {
+    await exec('bun', ['run', CLI_PATH, '-o', tmpDir, `http://localhost:${port}/page-a`])
+    const expectedPath = join(tmpDir, `localhost_${port}`, 'page-a.md')
+    const content = await readFile(expectedPath, 'utf-8')
+    expect(content).toContain('page-a')
+  })
+
+  // 12. Root URL maps to index.md
+  it('root URL is saved as index.md', async () => {
+    await exec('bun', ['run', CLI_PATH, '--output', tmpDir, `http://localhost:${port}/`])
+    const expectedPath = join(tmpDir, `localhost_${port}`, 'index.md')
+    const content = await readFile(expectedPath, 'utf-8')
+    expect(content).toBeTruthy()
+  })
+
+  // 13. Write failure handling: simulate by making target path a directory
+  it('handles write failure: reports error to stderr, continues, exits 1 when all fail', async () => {
+    // Create a directory at the path where the file should be written
+    const blockedPath = join(tmpDir, `localhost_${port}`, 'page-a.md')
+    await mkdir(blockedPath, { recursive: true }) // directory blocks file creation
+
+    try {
+      await exec('bun', ['run', CLI_PATH, '--output', tmpDir, `http://localhost:${port}/page-a`])
+      expect.unreachable('should have exited with non-zero')
+    } catch (err: unknown) {
+      const e = err as { stderr: string; code: number }
+      expect(e.stderr).toContain('Error: could not write')
+      expect(e.code).toBe(1)
+    }
   })
 })

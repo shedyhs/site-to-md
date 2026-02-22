@@ -77,5 +77,33 @@
       "9 additional e2e tests for edge cases (short flags, equals form, negative depth, self-links, circular links, depth 2)",
       "All 70 tests pass (build, typecheck, test, lint)"
     ]
+  },
+  {
+    "id": "P3",
+    "title": "Save markdown files by domain/path",
+    "passes": true,
+    "completedAt": "2026-02-21",
+    "summary": "Added -o/--output <dir> CLI flag to save converted markdown files to a directory organized as <dir>/<domain>/<path>.md instead of printing to stdout. Includes URL-to-filepath mapping with edge case handling (root URLs, trailing slashes, HTML/HTM extension stripping, port handling, query/fragment stripping), write error handling with continued processing, and 13 new e2e tests.",
+    "filesModified": [
+      "src/writer.ts",
+      "src/index.ts",
+      "tests/writer.test.ts",
+      "tests/e2e-cli-flows.test.ts"
+    ],
+    "details": [
+      "New src/writer.ts module with urlToFilePath() and writeMarkdown() exports",
+      "urlToFilePath: converts URL to filesystem path under outputDir, organized as <dir>/<host>/<path>.md",
+      "Handles root URLs (index.md), trailing slashes (/blog/ → blog/index.md), .html/.htm extension stripping",
+      "Non-default ports use underscore separator (localhost:3000 → localhost_3000)",
+      "Query params and fragments stripped from URL before path generation",
+      "writeMarkdown: creates intermediate directories recursively, writes content with trailing newline",
+      "CLI -o/--output flag with --output= equals form, validation for empty/missing values",
+      "Conditional output: files written to disk when --output set, stdout when not (100% backward compatible)",
+      "Write error handling: try/catch around writeMarkdown, errors to stderr, continues to next URL",
+      "Saved: <path> feedback printed to stderr for each successful write",
+      "13 unit tests for writer module (10 urlToFilePath cases + 3 writeMarkdown cases)",
+      "13 e2e tests covering file paths, directory creation, crawl+output, stderr feedback, exit codes, error handling",
+      "Help text updated with -o/--output option"
+    ]
   }
 ]

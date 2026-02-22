@@ -40,3 +40,8 @@ One or two sentences describing the proposed solution.
 ### [P2] Secondary feature
 - [x] Describe the second feature
 - [x] Another requirement
+
+### [P3] Save markdown files by domain/path
+- [x] Add -o/--output flag to save files to directory organized by domain/path
+- [x] URL-to-filepath mapping with proper edge case handling
+- [x] Write error handling with continued processing

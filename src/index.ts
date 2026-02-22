@@ -2,6 +2,7 @@
 import { createRequire } from 'node:module'
 import { convert } from './converter.js'
 import { crawl } from './crawler.js'
+import { urlToFilePath, writeMarkdown } from './writer.js'
 
 const require = createRequire(import.meta.url)
 const { version } = require('../package.json') as { version: string }
@@ -15,6 +16,7 @@ Options:
   -v, --version        Show version number
   --crawl              Follow links on fetched pages (same-origin only)
   -d, --depth <n>      Max crawl depth (default: 1, requires --crawl)
+  -o, --output <dir>   Save markdown files to directory (organized by domain/path)
 `
 
 async function fetchPage(url: string): Promise<{ html: string; url: string }> {
@@ -45,6 +47,7 @@ async function main() {
   // Parse flags
   let doCrawl = false
   let depth = 1
+  let outputDir: string | undefined
   const urls: string[] = []
 
   for (let i = 0; i < args.length; i++) {
@@ -65,6 +68,20 @@ async function main() {
         process.exit(1)
       }
       depth = parseInt(raw, 10)
+    } else if (arg === '--output' || arg === '-o') {
+      const raw = args[++i]
+      if (raw === undefined || raw === '') {
+        process.stderr.write(`Error: --output requires a directory path\n`)
+        process.exit(1)
+      }
+      outputDir = raw
+    } else if (arg.startsWith('--output=')) {
+      const raw = arg.slice('--output='.length)
+      if (raw === '') {
+        process.stderr.write(`Error: --output requires a directory path\n`)
+        process.exit(1)
+      }
+      outputDir = raw
     } else {
       urls.push(arg)
     }
@@ -101,10 +118,22 @@ async function main() {
         continue
       }
 
-      if (!firstOutput) process.stdout.write('\n---\n\n')
-      process.stdout.write(converted.markdown)
-      firstOutput = false
-      anySucceeded = true
+      if (outputDir !== undefined) {
+        const filePath = urlToFilePath(result.url, outputDir)
+        try {
+          await writeMarkdown(filePath, converted.markdown)
+          process.stderr.write(`Saved: ${filePath}\n`)
+          anySucceeded = true
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err)
+          process.stderr.write(`Error: could not write ${filePath}: ${message}\n`)
+        }
+      } else {
+        if (!firstOutput) process.stdout.write('\n---\n\n')
+        process.stdout.write(converted.markdown)
+        firstOutput = false
+        anySucceeded = true
+      }
     }
   } else {
     for (const url of normalizedUrls) {
@@ -127,14 +156,26 @@ async function main() {
         continue
       }
 
-      if (!firstOutput) process.stdout.write('\n---\n\n')
-      process.stdout.write(result.markdown)
-      firstOutput = false
-      anySucceeded = true
+      if (outputDir !== undefined) {
+        const filePath = urlToFilePath(finalUrl, outputDir)
+        try {
+          await writeMarkdown(filePath, result.markdown)
+          process.stderr.write(`Saved: ${filePath}\n`)
+          anySucceeded = true
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err)
+          process.stderr.write(`Error: could not write ${filePath}: ${message}\n`)
+        }
+      } else {
+        if (!firstOutput) process.stdout.write('\n---\n\n')
+        process.stdout.write(result.markdown)
+        firstOutput = false
+        anySucceeded = true
+      }
     }
   }
 
-  if (anySucceeded) {
+  if (anySucceeded && outputDir === undefined) {
     process.stdout.write('\n')
   }
 
