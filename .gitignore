@@ -22,5 +22,14 @@ node_modules/
 /playwright-report/
 /playwright/.cache/
 
+# build output (site-to-md)
+/dist/
+
+# test artifacts
+/test-output-tmp/
+
+# CLI output
+/output/
+
 # ralph working directory
 .ralph/
