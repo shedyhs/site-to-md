@@ -1,0 +1,564 @@
+import { describe, it, expect, beforeAll, afterAll } from 'vitest'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { join } from 'node:path'
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+
+const exec = promisify(execFile)
+const CLI_PATH = join(import.meta.dirname, '..', 'dist', 'index.js')
+
+/**
+ * Additional E2E tests covering user flows from the plan that are not
+ * already covered in e2e.test.ts:
+ * - URL normalization (auto-prepend https://)
+ * - No-article content → warning message
+ * - All URLs failing → exit 1
+ * - Warning + success mixed → exit 0 with warning
+ * - Output formatting: trailing newline, separator format
+ * - Error/warning message format
+ */
+
+describe('E2E: CLI additional user flows', () => {
+  let server: ReturnType<typeof createServer>
+  let port: number
+
+  beforeAll(async () => {
+    server = createServer((req: IncomingMessage, res: ServerResponse) => {
+      if (req.url === '/no-article') {
+        // A page with no article content (like a login page)
+        res.writeHead(200, { 'Content-Type': 'text/html' })
+        res.end(`<!DOCTYPE html>
+<html><head><title>Login</title></head>
+<body>
+<form action="/login" method="post">
+  <input type="text" name="username">
+  <input type="password" name="password">
+  <button type="submit">Login</button>
+</form>
+</body></html>`)
+        return
+      }
+
+      if (req.url === '/article-b') {
+        res.writeHead(200, { 'Content-Type': 'text/html' })
+        res.end(`<!DOCTYPE html>
+<html><head><title>Second Article</title></head>
+<body>
+<article>
+  <h1>Second Article</h1>
+  <p>This is a different article with its own content. It has enough text for
+  Mozilla Readability to confidently identify it as article content worth extracting.
+  Multiple sentences ensure reliable detection of article content.</p>
+  <p>A second paragraph provides additional content density. The Readability algorithm
+  needs sufficient text to distinguish article content from boilerplate navigation
+  and sidebar content that should be stripped away.</p>
+  <p>This third paragraph adds more substance. We want to make sure the test is not
+  flaky due to insufficient content length or density for the extraction algorithm.</p>
+</article>
+</body></html>`)
+        return
+      }
+
+      // Default route: article content
+      res.writeHead(200, { 'Content-Type': 'text/html' })
+      res.end(`<!DOCTYPE html>
+<html><head><title>Test Article</title></head>
+<body>
+<article>
+  <h1>Test Article</h1>
+  <p>This is the first paragraph of the test article. It contains enough text for
+  Mozilla Readability to confidently identify this as article content worth extracting.
+  We need several sentences to make this work reliably.</p>
+  <p>Here is a second paragraph with more content. The Readability algorithm looks at
+  the density of text versus HTML tags to determine what constitutes the main article
+  content on a page. Short snippets may not be detected.</p>
+  <p>A third paragraph ensures we have sufficient content density. This test article
+  is intentionally verbose to avoid flaky tests caused by Readability returning null
+  on content that is too short or sparse.</p>
+</article>
+</body></html>`)
+    })
+    await new Promise<void>((resolve) => server.listen(0, resolve))
+    port = (server.address() as { port: number }).port
+  })
+
+  afterAll(() => server.close())
+
+  // --- URL normalization ---
+
+  it('auto-prepends https:// to URLs without a protocol', async () => {
+    // Passing a bare hostname (no http:// or https://) should cause the CLI
+    // to prepend https://. Since our test server is HTTP-only, the https
+    // connection will fail, and the error message should reference the https URL.
+    try {
+      await exec('bun', ['run', CLI_PATH, `localhost:${port}`])
+      expect.unreachable('should have failed since https is not available')
+    } catch (err: unknown) {
+      const e = err as { stderr: string; code: number }
+      expect(e.stderr).toContain(`https://localhost:${port}`)
+      expect(e.stderr).toContain('Error:')
+    }
+  })
+
+  // --- No-article content ---
+
+  it('prints warning to stderr when page has no extractable article', async () => {
+    try {
+      await exec('bun', ['run', CLI_PATH, `http://localhost:${port}/no-article`])
+      expect.unreachable('should have exited with non-zero')
+    } catch (err: unknown) {
+      const e = err as { stderr: string; code: number }
+      expect(e.stderr).toContain('Warning:')
+      expect(e.stderr).toContain('could not extract article')
+      expect(e.code).toBe(1)
+    }
+  })
+
+  // --- All URLs failing ---
+
+  it('exits 1 when all URLs fail', async () => {
+    try {
+      await exec('bun', ['run', CLI_PATH, 'http://localhost:1', 'http://localhost:2'])
+      expect.unreachable('should have exited with non-zero')
+    } catch (err: unknown) {
+      const e = err as { stderr: string; code: number }
+      // Both URLs should produce errors on stderr
+      expect(e.stderr).toContain('http://localhost:1')
+      expect(e.stderr).toContain('http://localhost:2')
+      expect(e.code).toBe(1)
+    }
+  })
+
+  // --- Warning + success mixed ---
+
+  it('exits 0 when one URL has no article but another succeeds', async () => {
+    const { stdout, stderr } = await exec('bun', [
+      'run',
+      CLI_PATH,
+      `http://localhost:${port}/no-article`,
+      `http://localhost:${port}`,
+    ])
+    // The article URL should produce output
+    expect(stdout.toLowerCase()).toContain('test article')
+    // The no-article URL should produce a warning
+    expect(stderr).toContain('Warning:')
+    expect(stderr).toContain('could not extract article')
+  })
+
+  // --- Output formatting ---
+
+  it('single URL output ends with exactly one trailing newline', async () => {
+    const { stdout } = await exec('bun', ['run', CLI_PATH, `http://localhost:${port}`])
+    // Should end with \n but not \n\n
+    expect(stdout).toMatch(/[^\n]\n$/)
+  })
+
+  it('separator between multiple URLs is exactly \\n---\\n\\n', async () => {
+    const { stdout } = await exec('bun', [
+      'run',
+      CLI_PATH,
+      `http://localhost:${port}`,
+      `http://localhost:${port}/article-b`,
+    ])
+    // The separator should be \n---\n\n between the two articles
+    expect(stdout).toContain('\n---\n\n')
+    // Should contain content from both articles (check body text, not h1 titles)
+    expect(stdout.toLowerCase()).toContain('first paragraph of the test article')
+    expect(stdout.toLowerCase()).toContain('different article with its own content')
+    // Only one separator for two articles
+    const separatorCount = stdout.split('\n---\n\n').length - 1
+    expect(separatorCount).toBe(1)
+  })
+
+  // --- Error message format ---
+
+  it('error message format is "Error: <url>: <message>"', async () => {
+    try {
+      await exec('bun', ['run', CLI_PATH, 'http://localhost:1'])
+      expect.unreachable('should have exited with non-zero')
+    } catch (err: unknown) {
+      const e = err as { stderr: string }
+      // Should match format: Error: http://localhost:1: <some message>
+      expect(e.stderr).toMatch(/Error: http:\/\/localhost:1: .+/)
+    }
+  })
+
+  it('warning message format is "Warning: <url>: could not extract article"', async () => {
+    try {
+      await exec('bun', ['run', CLI_PATH, `http://localhost:${port}/no-article`])
+      expect.unreachable('should have exited with non-zero')
+    } catch (err: unknown) {
+      const e = err as { stderr: string }
+      expect(e.stderr).toMatch(
+        new RegExp(`Warning: http://localhost:${port}/no-article: could not extract article`),
+      )
+    }
+  })
+
+  // --- Help text content ---
+
+  it('help text contains usage line, options, and descriptions', async () => {
+    const { stdout } = await exec('bun', ['run', CLI_PATH, '--help'])
+    expect(stdout).toContain('Usage: site-to-md [options] <url...>')
+    expect(stdout).toContain('--help')
+    expect(stdout).toContain('--version')
+    expect(stdout).toContain('-h')
+    expect(stdout).toContain('-v')
+    expect(stdout).toContain('--crawl')
+    expect(stdout).toContain('--depth')
+  })
+
+  // --- No output on all failures ---
+
+  it('produces no stdout when all URLs fail', async () => {
+    try {
+      await exec('bun', ['run', CLI_PATH, 'http://localhost:1'])
+      expect.unreachable('should have exited with non-zero')
+    } catch (err: unknown) {
+      const e = err as { stdout: string; code: number }
+      expect(e.stdout).toBe('')
+      expect(e.code).toBe(1)
+    }
+  })
+})
+
+describe('E2E: Crawl flows', () => {
+  let server: ReturnType<typeof createServer>
+  let port: number
+
+  const articleHtml = (title: string, bodyId: string, links: string[]) => {
+    // Links go in <nav> so extractLinks finds them but Readability strips them from markdown
+    const linkHtml = links.map((href) => `<a href="${href}">${href}</a>`).join('\n  ')
+    return `<!DOCTYPE html>
+<html><head><title>${title}</title></head>
+<body>
+<nav>${linkHtml}</nav>
+<article>
+  <h1>${title}</h1>
+  <p>This is the first paragraph of ${bodyId}. It contains enough text for Mozilla
+  Readability to confidently identify this as article content worth extracting.
+  We need several sentences to make this work reliably across all test cases.</p>
+  <p>Here is a second paragraph with more content. The Readability algorithm looks at
+  the density of text versus HTML tags to determine what constitutes the main article
+  content on a page. Short snippets may not be detected reliably.</p>
+  <p>A third paragraph ensures we have sufficient content density. This article
+  is intentionally verbose to avoid flaky tests caused by Readability returning null.</p>
+</article>
+</body></html>`
+  }
+
+  beforeAll(async () => {
+    server = createServer((req: IncomingMessage, res: ServerResponse) => {
+      const url = req.url ?? '/'
+      res.writeHead(200, { 'Content-Type': 'text/html' })
+
+      if (url === '/seed-a') {
+        res.end(articleHtml('Seed A', 'seed-a', ['/child-a1', '/child-a2']))
+      } else if (url === '/seed-b') {
+        res.end(articleHtml('Seed B', 'seed-b', ['/child-b1']))
+      } else if (url === '/child-a1') {
+        res.end(articleHtml('Child A1', 'child-a1', []))
+      } else if (url === '/child-a2') {
+        res.end(articleHtml('Child A2', 'child-a2', []))
+      } else if (url === '/child-b1') {
+        res.end(articleHtml('Child B1', 'child-b1', []))
+      } else if (url === '/seed-with-bad-link') {
+        res.end(articleHtml('Seed With Bad Link', 'seed-with-bad-link', ['/child-a1']))
+      } else if (url === '/order-seed') {
+        // Seed links to two children; output order should be: seed, then children in link order
+        res.end(articleHtml('Order Seed', 'order-seed', ['/order-child-1', '/order-child-2']))
+      } else if (url === '/order-child-1') {
+        res.end(articleHtml('Order Child One', 'order-child-1', []))
+      } else if (url === '/order-child-2') {
+        res.end(articleHtml('Order Child Two', 'order-child-2', []))
+      } else if (url === '/self-link-seed') {
+        // Page that links to itself
+        res.end(articleHtml('Self Link Seed', 'self-link-seed', ['/self-link-seed', '/child-a1']))
+      } else if (url === '/no-article-child') {
+        // A linked page with no article content (like a login page)
+        res.end(`<!DOCTYPE html>
+<html><head><title>Login</title></head>
+<body>
+<form action="/login" method="post">
+  <input type="text" name="username">
+  <input type="password" name="password">
+  <button type="submit">Login</button>
+</form>
+</body></html>`)
+      } else if (url === '/seed-with-no-article-child') {
+        res.end(
+          articleHtml('Seed With No Article Child', 'seed-with-no-article-child', [
+            '/no-article-child',
+            '/child-a1',
+          ]),
+        )
+      } else {
+        res.end(articleHtml('Default', 'default', []))
+      }
+    })
+    await new Promise<void>((resolve) => server.listen(0, resolve))
+    port = (server.address() as { port: number }).port
+  })
+
+  afterAll(() => server.close())
+
+  it('crawl discovers and converts linked pages', async () => {
+    const { stdout } = await exec('bun', [
+      'run',
+      CLI_PATH,
+      '--crawl',
+      `http://localhost:${port}/seed-a`,
+    ])
+    expect(stdout).toContain('seed-a')
+    expect(stdout).toContain('child-a1')
+    expect(stdout).toContain('child-a2')
+  })
+
+  it('crawl with multiple seed URLs processes all seeds and their links', async () => {
+    const { stdout } = await exec('bun', [
+      'run',
+      CLI_PATH,
+      '--crawl',
+      `http://localhost:${port}/seed-a`,
+      `http://localhost:${port}/seed-b`,
+    ])
+    expect(stdout).toContain('seed-a')
+    expect(stdout).toContain('seed-b')
+    expect(stdout).toContain('child-a1')
+    expect(stdout).toContain('child-a2')
+    expect(stdout).toContain('child-b1')
+  })
+
+  it('crawl with mixed success (bad link) still exits 0 if any succeed', async () => {
+    const { stdout, stderr } = await exec('bun', [
+      'run',
+      CLI_PATH,
+      '--crawl',
+      `http://localhost:${port}/seed-with-bad-link`,
+      'http://localhost:1/bad',
+    ])
+    // seed-with-bad-link body text should appear in output
+    expect(stdout).toContain('seed-with-bad-link')
+    expect(stderr).toContain('Error:')
+  })
+
+  it('crawl output order: seed first, then discovered pages', async () => {
+    const { stdout } = await exec('bun', [
+      'run',
+      CLI_PATH,
+      '--crawl',
+      `http://localhost:${port}/order-seed`,
+    ])
+    const seedPos = stdout.indexOf('order-seed')
+    const child1Pos = stdout.indexOf('order-child-1')
+    const child2Pos = stdout.indexOf('order-child-2')
+    expect(seedPos).toBeGreaterThanOrEqual(0)
+    expect(child1Pos).toBeGreaterThanOrEqual(0)
+    expect(child2Pos).toBeGreaterThanOrEqual(0)
+    expect(seedPos).toBeLessThan(child1Pos)
+    expect(seedPos).toBeLessThan(child2Pos)
+  })
+
+  it('-d short flag works as alias for --depth', async () => {
+    const { stdout } = await exec('bun', [
+      'run',
+      CLI_PATH,
+      '--crawl',
+      '-d',
+      '0',
+      `http://localhost:${port}/order-seed`,
+    ])
+    expect(stdout).toContain('order-seed')
+    expect(stdout).not.toContain('order-child-1')
+    expect(stdout).not.toContain('order-child-2')
+  })
+
+  it('--depth=N equals form works', async () => {
+    const { stdout } = await exec('bun', [
+      'run',
+      CLI_PATH,
+      '--crawl',
+      '--depth=0',
+      `http://localhost:${port}/order-seed`,
+    ])
+    expect(stdout).toContain('order-seed')
+    expect(stdout).not.toContain('order-child-1')
+  })
+
+  it('self-linking page does not cause infinite loop or duplicate output', async () => {
+    const { stdout } = await exec('bun', [
+      'run',
+      CLI_PATH,
+      '--crawl',
+      `http://localhost:${port}/self-link-seed`,
+    ])
+    // self-link-seed body text should appear exactly once
+    const selfLinkCount = (stdout.match(/self-link-seed/g) ?? []).length
+    expect(selfLinkCount).toBe(1)
+    // child-a1 should still be discovered
+    expect(stdout).toContain('child-a1')
+  })
+
+  it('crawl continues when a linked page has no article content', async () => {
+    const { stdout, stderr } = await exec('bun', [
+      'run',
+      CLI_PATH,
+      '--crawl',
+      `http://localhost:${port}/seed-with-no-article-child`,
+    ])
+    // Seed and child-a1 should appear in output
+    expect(stdout).toContain('seed-with-no-article-child')
+    expect(stdout).toContain('child-a1')
+    // no-article-child should produce a warning
+    expect(stderr).toContain('Warning:')
+    expect(stderr).toContain('could not extract article')
+  })
+
+  it('crawl separator format is \\n---\\n\\n between pages', async () => {
+    const { stdout } = await exec('bun', [
+      'run',
+      CLI_PATH,
+      '--crawl',
+      `http://localhost:${port}/seed-a`,
+    ])
+    // Should have \n---\n\n separators between crawled pages
+    expect(stdout).toContain('\n---\n\n')
+    // seed-a links to child-a1 and child-a2, so 3 pages = 2 separators
+    const separatorCount = stdout.split('\n---\n\n').length - 1
+    expect(separatorCount).toBe(2)
+  })
+
+  it('--depth with negative value prints error and exits 1', async () => {
+    try {
+      await exec('bun', [
+        'run',
+        CLI_PATH,
+        '--crawl',
+        '--depth',
+        '-1',
+        `http://localhost:${port}/seed-a`,
+      ])
+      expect.unreachable('should have exited with non-zero')
+    } catch (err: unknown) {
+      const e = err as { stderr: string; code: number }
+      expect(e.stderr).toContain('--depth requires a non-negative integer')
+      expect(e.code).toBe(1)
+    }
+  })
+})
+
+describe('E2E: Crawl depth 2 and circular links', () => {
+  let server: ReturnType<typeof createServer>
+  let port: number
+
+  const articleHtml = (title: string, bodyId: string, links: string[]) => {
+    const linkHtml = links.map((href) => `<a href="${href}">${href}</a>`).join('\n  ')
+    return `<!DOCTYPE html>
+<html><head><title>${title}</title></head>
+<body>
+<nav>${linkHtml}</nav>
+<article>
+  <h1>${title}</h1>
+  <p>This is the first paragraph of ${bodyId}. It contains enough text for Mozilla
+  Readability to confidently identify this as article content worth extracting.
+  We need several sentences to make this work reliably across all test cases.</p>
+  <p>Here is a second paragraph with more content. The Readability algorithm looks at
+  the density of text versus HTML tags to determine what constitutes the main article
+  content on a page. Short snippets may not be detected reliably.</p>
+  <p>A third paragraph ensures we have sufficient content density. This article
+  is intentionally verbose to avoid flaky tests caused by Readability returning null.</p>
+</article>
+</body></html>`
+  }
+
+  beforeAll(async () => {
+    server = createServer((req: IncomingMessage, res: ServerResponse) => {
+      const url = req.url ?? '/'
+      res.writeHead(200, { 'Content-Type': 'text/html' })
+
+      if (url === '/depth2-root') {
+        // Root links to level1-a and level1-b
+        res.end(articleHtml('Depth2 Root', 'depth2-root', ['/depth2-level1-a', '/depth2-level1-b']))
+      } else if (url === '/depth2-level1-a') {
+        // Level 1 links to level2 pages
+        res.end(articleHtml('Level1 A', 'depth2-level1-a', ['/depth2-level2-a']))
+      } else if (url === '/depth2-level1-b') {
+        res.end(articleHtml('Level1 B', 'depth2-level1-b', ['/depth2-level2-b']))
+      } else if (url === '/depth2-level2-a') {
+        // Level 2 links to level3 (should NOT be followed at depth 2)
+        res.end(articleHtml('Level2 A', 'depth2-level2-a', ['/depth2-level3-nope']))
+      } else if (url === '/depth2-level2-b') {
+        res.end(articleHtml('Level2 B', 'depth2-level2-b', []))
+      } else if (url === '/depth2-level3-nope') {
+        res.end(articleHtml('Level3 Nope', 'depth2-level3-nope', []))
+      } else if (url === '/circular-a') {
+        // Circular: A → B
+        res.end(articleHtml('Circular A', 'circular-a', ['/circular-b']))
+      } else if (url === '/circular-b') {
+        // Circular: B → A (back-link)
+        res.end(articleHtml('Circular B', 'circular-b', ['/circular-a']))
+      } else {
+        res.end(articleHtml('Default', 'default', []))
+      }
+    })
+    await new Promise<void>((resolve) => server.listen(0, resolve))
+    port = (server.address() as { port: number }).port
+  })
+
+  afterAll(() => server.close())
+
+  it('--depth 2 follows links two levels deep', async () => {
+    const { stdout } = await exec('bun', [
+      'run',
+      CLI_PATH,
+      '--crawl',
+      '--depth',
+      '2',
+      `http://localhost:${port}/depth2-root`,
+    ])
+    // Root (depth 0) → level1 (depth 1) → level2 (depth 2) should all appear
+    expect(stdout).toContain('depth2-root')
+    expect(stdout).toContain('depth2-level1-a')
+    expect(stdout).toContain('depth2-level1-b')
+    expect(stdout).toContain('depth2-level2-a')
+    expect(stdout).toContain('depth2-level2-b')
+    // Level 3 should NOT appear (depth limit is 2)
+    expect(stdout).not.toContain('depth2-level3-nope')
+  })
+
+  it('--depth 1 does not reach level 2 pages', async () => {
+    const { stdout } = await exec('bun', [
+      'run',
+      CLI_PATH,
+      '--crawl',
+      '--depth',
+      '1',
+      `http://localhost:${port}/depth2-root`,
+    ])
+    expect(stdout).toContain('depth2-root')
+    expect(stdout).toContain('depth2-level1-a')
+    expect(stdout).toContain('depth2-level1-b')
+    // Level 2 pages should NOT appear at depth 1
+    expect(stdout).not.toContain('depth2-level2-a')
+    expect(stdout).not.toContain('depth2-level2-b')
+  })
+
+  it('circular links do not cause infinite loop', async () => {
+    const { stdout } = await exec('bun', [
+      'run',
+      CLI_PATH,
+      '--crawl',
+      '--depth',
+      '2',
+      `http://localhost:${port}/circular-a`,
+    ])
+    // Both pages should appear
+    expect(stdout).toContain('circular-a')
+    expect(stdout).toContain('circular-b')
+    // Each should appear exactly once (no duplicate fetching)
+    const countA = (stdout.match(/circular-a/g) ?? []).length
+    const countB = (stdout.match(/circular-b/g) ?? []).length
+    expect(countA).toBe(1)
+    expect(countB).toBe(1)
+  })
+})

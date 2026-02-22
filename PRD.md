@@ -38,5 +38,5 @@ One or two sentences describing the proposed solution.
 - [x] Edge case to handle
 
 ### [P2] Secondary feature
-- [ ] Describe the second feature
-- [ ] Another requirement
+- [x] Describe the second feature
+- [x] Another requirement

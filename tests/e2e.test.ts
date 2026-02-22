@@ -1,8 +1,9 @@
-import { describe, it, expect, afterEach } from 'vitest'
+import { describe, it, expect, afterEach, beforeAll, afterAll } from 'vitest'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { rm } from 'node:fs/promises'
 import { join } from 'node:path'
+import { createServer } from 'node:http'
 import { convert } from '../src/converter.js'
 
 const exec = promisify(execFile)
@@ -194,13 +195,246 @@ describe('E2E: CLI binary', () => {
 
   it('shows help text with --help flag', async () => {
     const { stdout } = await exec('bun', ['run', CLI_PATH, '--help'])
-    // The CLI should display usage information
-    expect(stdout).toBeTruthy()
+    expect(stdout).toContain('Usage: site-to-md')
   })
 
-  it('runs the CLI binary without errors', async () => {
-    // The current stub just prints a message — verify it runs
-    const { stdout } = await exec('bun', ['run', CLI_PATH])
-    expect(stdout).toContain('site-to-md')
+  it('shows usage on stderr when run with no arguments', async () => {
+    try {
+      await exec('bun', ['run', CLI_PATH])
+      expect.unreachable('should have exited with non-zero')
+    } catch (err: unknown) {
+      const e = err as { stderr: string; code: number }
+      expect(e.stderr).toContain('Usage: site-to-md')
+      expect(e.code).toBe(1)
+    }
+  })
+})
+
+describe('E2E: CLI fetch', () => {
+  let server: ReturnType<typeof createServer>
+  let port: number
+
+  beforeAll(async () => {
+    server = createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/html' })
+      res.end(`<!DOCTYPE html>
+<html><head><title>Test Article</title></head>
+<body>
+<article>
+  <h1>Test Article</h1>
+  <p>This is the first paragraph of the test article. It contains enough text for
+  Mozilla Readability to confidently identify this as article content worth extracting.
+  We need several sentences to make this work reliably.</p>
+  <p>Here is a second paragraph with more content. The Readability algorithm looks at
+  the density of text versus HTML tags to determine what constitutes the main article
+  content on a page. Short snippets may not be detected.</p>
+  <p>A third paragraph ensures we have sufficient content density. This test article
+  is intentionally verbose to avoid flaky tests caused by Readability returning null
+  on content that is too short or sparse.</p>
+</article>
+</body></html>`)
+    })
+    await new Promise<void>((resolve) => server.listen(0, resolve))
+    port = (server.address() as { port: number }).port
+  })
+
+  afterAll(() => server.close())
+
+  it('--depth without --crawl prints error and exits 1', async () => {
+    try {
+      await exec('bun', ['run', CLI_PATH, '--depth', '2', `http://localhost:${port}`])
+      expect.unreachable('should have exited with non-zero')
+    } catch (err: unknown) {
+      const e = err as { stderr: string; code: number }
+      expect(e.stderr).toContain('--depth requires --crawl')
+      expect(e.code).toBe(1)
+    }
+  })
+
+  it('--depth with non-integer value prints error and exits 1', async () => {
+    try {
+      await exec('bun', ['run', CLI_PATH, '--crawl', '--depth', 'abc', `http://localhost:${port}`])
+      expect.unreachable('should have exited with non-zero')
+    } catch (err: unknown) {
+      const e = err as { stderr: string; code: number }
+      expect(e.stderr).toContain('--depth requires a non-negative integer')
+      expect(e.code).toBe(1)
+    }
+  })
+
+  it('single URL → outputs markdown', async () => {
+    const { stdout } = await exec('bun', ['run', CLI_PATH, `http://localhost:${port}`])
+    expect(stdout.toLowerCase()).toContain('test article')
+  })
+
+  it('multiple URLs → outputs separated by ---', async () => {
+    const { stdout } = await exec('bun', [
+      'run',
+      CLI_PATH,
+      `http://localhost:${port}`,
+      `http://localhost:${port}`,
+    ])
+    expect(stdout).toContain('---')
+    expect(stdout.split('---').length).toBe(2)
+    expect(stdout.trimEnd()).not.toMatch(/---\s*$/)
+  })
+
+  it('invalid URL → prints error to stderr, exits 1', async () => {
+    try {
+      await exec('bun', ['run', CLI_PATH, 'http://localhost:1'])
+      expect.unreachable('should have exited with non-zero')
+    } catch (err: unknown) {
+      const e = err as { stderr: string; code: number }
+      expect(e.stderr).toContain('Error:')
+      expect(e.code).toBe(1)
+    }
+  })
+
+  it('--version → prints version number', async () => {
+    const { stdout } = await exec('bun', ['run', CLI_PATH, '--version'])
+    expect(stdout).toContain('0.1.0')
+  })
+
+  it('mixed success/failure → exit 0 if at least one succeeds', async () => {
+    const { stdout, stderr } = await exec('bun', [
+      'run',
+      CLI_PATH,
+      'http://localhost:1',
+      `http://localhost:${port}`,
+    ])
+    expect(stdout.toLowerCase()).toContain('test article')
+    expect(stderr).toContain('Error:')
+  })
+
+  it('short flags -h and -v work', async () => {
+    const { stdout: helpOut } = await exec('bun', ['run', CLI_PATH, '-h'])
+    expect(helpOut).toContain('Usage: site-to-md')
+
+    const { stdout: versionOut } = await exec('bun', ['run', CLI_PATH, '-v'])
+    expect(versionOut).toContain('0.1.0')
+  })
+})
+
+describe('E2E: CLI crawl', () => {
+  let server: ReturnType<typeof createServer>
+  let port: number
+
+  // Page content helpers
+  const articleHtml = (title: string, bodyId: string, links: string[]) => {
+    // Links go in <nav> so extractLinks finds them but Readability strips them from markdown
+    const linkHtml = links.map((href) => `<a href="${href}">${href}</a>`).join('\n  ')
+    return `<!DOCTYPE html>
+<html><head><title>${title}</title></head>
+<body>
+<nav>${linkHtml}</nav>
+<article>
+  <h1>${title}</h1>
+  <p>This is the first paragraph of ${bodyId}. It contains enough text for Mozilla
+  Readability to confidently identify this as article content worth extracting.
+  We need several sentences to make this work reliably across all test cases.</p>
+  <p>Here is a second paragraph with more content. The Readability algorithm looks at
+  the density of text versus HTML tags to determine what constitutes the main article
+  content on a page. Short snippets may not be detected reliably.</p>
+  <p>A third paragraph ensures we have sufficient content density. This article body
+  is intentionally verbose to avoid flaky tests caused by Readability returning null.</p>
+</article>
+</body></html>`
+  }
+
+  beforeAll(async () => {
+    server = createServer((req, res) => {
+      const url = req.url ?? '/'
+      res.writeHead(200, { 'Content-Type': 'text/html' })
+
+      if (url === '/seed') {
+        // Seed page links to /linked-a and /linked-b, and a cross-origin link
+        res.end(
+          articleHtml('Seed Page', 'seed-page', [
+            '/linked-a',
+            '/linked-b',
+            'https://cross-origin.example.com/page',
+          ]),
+        )
+      } else if (url === '/linked-a') {
+        res.end(articleHtml('Linked Page A', 'linked-page-a', []))
+      } else if (url === '/linked-b') {
+        res.end(articleHtml('Linked Page B', 'linked-page-b', ['/linked-a']))
+      } else if (url === '/dedup-seed') {
+        // Seed page with the same link appearing twice
+        res.end(articleHtml('Dedup Seed', 'dedup-seed', ['/linked-a', '/linked-a', '/linked-a']))
+      } else if (url === '/depth0-seed') {
+        res.end(articleHtml('Depth Zero Seed', 'depth-zero-seed', ['/linked-a', '/linked-b']))
+      } else {
+        res.end(articleHtml('Default Page', 'default-page', []))
+      }
+    })
+    await new Promise<void>((resolve) => server.listen(0, resolve))
+    port = (server.address() as { port: number }).port
+  })
+
+  afterAll(() => server.close())
+
+  it('--crawl fetches seed and same-origin linked pages', async () => {
+    const { stdout } = await exec('bun', [
+      'run',
+      CLI_PATH,
+      '--crawl',
+      `http://localhost:${port}/seed`,
+    ])
+    expect(stdout).toContain('seed-page')
+    expect(stdout).toContain('linked-page-a')
+    expect(stdout).toContain('linked-page-b')
+  })
+
+  it('--crawl skips cross-origin links', async () => {
+    const { stdout } = await exec('bun', [
+      'run',
+      CLI_PATH,
+      '--crawl',
+      `http://localhost:${port}/seed`,
+    ])
+    expect(stdout).not.toContain('cross-origin.example.com')
+  })
+
+  it('output contains --- separators between crawled pages', async () => {
+    const { stdout } = await exec('bun', [
+      'run',
+      CLI_PATH,
+      '--crawl',
+      `http://localhost:${port}/seed`,
+    ])
+    expect(stdout).toContain('---')
+  })
+
+  it('--crawl --depth 0 only fetches the seed URL', async () => {
+    const { stdout } = await exec('bun', [
+      'run',
+      CLI_PATH,
+      '--crawl',
+      '--depth',
+      '0',
+      `http://localhost:${port}/depth0-seed`,
+    ])
+    expect(stdout).toContain('depth-zero-seed')
+    expect(stdout).not.toContain('linked-page-a')
+    expect(stdout).not.toContain('linked-page-b')
+  })
+
+  it('--crawl deduplicates pages when same link appears multiple times', async () => {
+    const { stdout } = await exec('bun', [
+      'run',
+      CLI_PATH,
+      '--crawl',
+      `http://localhost:${port}/dedup-seed`,
+    ])
+    // linked-page-a body text should appear only once despite being linked 3 times
+    const linkedACount = (stdout.match(/linked-page-a/g) ?? []).length
+    expect(linkedACount).toBe(1)
+  })
+
+  it('help text includes --crawl and --depth options', async () => {
+    const { stdout } = await exec('bun', ['run', CLI_PATH, '--help'])
+    expect(stdout).toContain('--crawl')
+    expect(stdout).toContain('--depth')
   })
 })

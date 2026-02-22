@@ -1,2 +1,144 @@
 #!/usr/bin/env node
-console.log('site-to-md: not yet implemented')
+import { createRequire } from 'node:module'
+import { convert } from './converter.js'
+import { crawl } from './crawler.js'
+
+const require = createRequire(import.meta.url)
+const { version } = require('../package.json') as { version: string }
+
+const USAGE = `Usage: site-to-md [options] <url...>
+
+Convert web pages to markdown.
+
+Options:
+  -h, --help           Show this help message
+  -v, --version        Show version number
+  --crawl              Follow links on fetched pages (same-origin only)
+  -d, --depth <n>      Max crawl depth (default: 1, requires --crawl)
+`
+
+async function fetchPage(url: string): Promise<{ html: string; url: string }> {
+  const response = await fetch(url, {
+    signal: AbortSignal.timeout(30_000),
+    headers: { 'User-Agent': 'site-to-md' },
+  })
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status}`)
+  }
+  const html = await response.text()
+  return { html, url: response.url }
+}
+
+async function main() {
+  const args = process.argv.slice(2)
+
+  if (args.includes('--help') || args.includes('-h')) {
+    process.stdout.write(USAGE)
+    process.exit(0)
+  }
+
+  if (args.includes('--version') || args.includes('-v')) {
+    process.stdout.write(`${version}\n`)
+    process.exit(0)
+  }
+
+  // Parse flags
+  let doCrawl = false
+  let depth = 1
+  const urls: string[] = []
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]
+    if (arg === '--crawl') {
+      doCrawl = true
+    } else if (arg === '--depth' || arg === '-d') {
+      const raw = args[++i]
+      if (raw === undefined || !/^\d+$/.test(raw)) {
+        process.stderr.write(`Error: --depth requires a non-negative integer\n`)
+        process.exit(1)
+      }
+      depth = parseInt(raw, 10)
+    } else if (arg.startsWith('--depth=')) {
+      const raw = arg.slice('--depth='.length)
+      if (!/^\d+$/.test(raw)) {
+        process.stderr.write(`Error: --depth requires a non-negative integer\n`)
+        process.exit(1)
+      }
+      depth = parseInt(raw, 10)
+    } else {
+      urls.push(arg)
+    }
+  }
+
+  // Validate: --depth requires --crawl
+  if (!doCrawl && args.some((a) => a === '--depth' || a === '-d' || a.startsWith('--depth='))) {
+    process.stderr.write(`Error: --depth requires --crawl\n`)
+    process.exit(1)
+  }
+
+  if (urls.length === 0) {
+    process.stderr.write(USAGE)
+    process.exit(1)
+  }
+
+  const normalizedUrls = urls.map((url) =>
+    url.startsWith('http://') || url.startsWith('https://') ? url : `https://${url}`,
+  )
+
+  let firstOutput = true
+  let anySucceeded = false
+
+  if (doCrawl) {
+    for await (const result of crawl(normalizedUrls, { depth, fetchPage })) {
+      if ('error' in result) {
+        process.stderr.write(`Error: ${result.url}: ${result.error}\n`)
+        continue
+      }
+
+      const converted = convert(result.html, result.url)
+      if (converted === null) {
+        process.stderr.write(`Warning: ${result.url}: could not extract article\n`)
+        continue
+      }
+
+      if (!firstOutput) process.stdout.write('\n---\n\n')
+      process.stdout.write(converted.markdown)
+      firstOutput = false
+      anySucceeded = true
+    }
+  } else {
+    for (const url of normalizedUrls) {
+      let html: string
+      let finalUrl: string
+
+      try {
+        const result = await fetchPage(url)
+        html = result.html
+        finalUrl = result.url
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err)
+        process.stderr.write(`Error: ${url}: ${message}\n`)
+        continue
+      }
+
+      const result = convert(html, finalUrl)
+      if (result === null) {
+        process.stderr.write(`Warning: ${url}: could not extract article\n`)
+        continue
+      }
+
+      if (!firstOutput) process.stdout.write('\n---\n\n')
+      process.stdout.write(result.markdown)
+      firstOutput = false
+      anySucceeded = true
+    }
+  }
+
+  if (anySucceeded) {
+    process.stdout.write('\n')
+  }
+
+  process.exit(anySucceeded ? 0 : 1)
+}
+
+main()
