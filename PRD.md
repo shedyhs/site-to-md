@@ -33,9 +33,9 @@ One or two sentences describing the proposed solution.
 - [x] Set up testing framework
 
 ### [P1] Core feature
-- [ ] Describe the first user-facing feature
-- [ ] Another requirement for this feature
-- [ ] Edge case to handle
+- [x] Describe the first user-facing feature
+- [x] Another requirement for this feature
+- [x] Edge case to handle
 
 ### [P2] Secondary feature
 - [ ] Describe the second feature

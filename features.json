@@ -34,11 +34,26 @@
   {
     "id": "P1",
     "title": "Core feature",
-    "passes": false,
-    "completedAt": null,
-    "summary": null,
-    "filesModified": [],
-    "details": []
+    "passes": true,
+    "completedAt": "2026-02-21",
+    "summary": "Full CLI implementation: accepts URLs, fetches pages, converts to markdown via Readability+Turndown, and prints results to stdout. Supports --help/-h, --version/-v, URL normalization, sequential multi-URL processing with --- separators, and proper exit codes.",
+    "filesModified": [
+      "src/index.ts",
+      "tests/e2e.test.ts",
+      "tests/e2e-cli-flows.test.ts"
+    ],
+    "details": [
+      "Replaced stub src/index.ts with full CLI (~70 lines): arg parsing, fetchPage helper, sequential URL processing",
+      "Manual process.argv parsing with --help/-h, --version/-v, no-args usage to stderr",
+      "URL normalization: prepends https:// if no protocol specified",
+      "fetchPage() with 30s timeout, User-Agent: site-to-md, uses response.url for redirect handling",
+      "Sequential processing with separator logic (\\n---\\n\\n between outputs)",
+      "Exit 0 if at least one URL succeeds, exit 1 if all fail",
+      "process.stdout.write() used throughout for precise newline control",
+      "Updated existing e2e tests and added 6 new CLI fetch tests in e2e.test.ts",
+      "Added 10 additional e2e tests in e2e-cli-flows.test.ts covering edge cases",
+      "All 35 tests pass (build, typecheck, test, lint)"
+    ]
   },
   {
     "id": "P2",
