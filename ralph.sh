@@ -10,14 +10,14 @@ cleanup() {
 trap cleanup INT TERM
 
 RALPH_DIR=".ralph"
-LOOPS=1
+LOOPS=100
 TASK=""
 
 usage() {
   echo "Usage: $0 <task description> [--loop=N]"
   echo ""
   echo "  <task>     What to implement (optional, picks from PRD if omitted)"
-  echo "  --loop=N   Number of iterations (default: 1)"
+  echo "  --loop=N   Number of iterations (default: 100)"
   echo ""
   echo "Examples:"
   echo "  $0 transforma o frontend em componentes --loop=3"
@@ -133,7 +133,7 @@ run_implementer() {
     Also read @.ralph/test-report.md for test results."
   fi
 
-  claude --permission-mode bypassPermissions -p "@.ralph/plan.md \
+  claude --permission-mode bypassPermissions --model sonnet -p "@.ralph/plan.md \
   You are the IMPLEMENTER. Your job: \
   1. Read the approved plan in .ralph/plan.md. \
   2. Implement the code changes described in the plan. \
