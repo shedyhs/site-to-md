@@ -1,0 +1,139 @@
+[
+  {
+    "id": "P0",
+    "title": "Initial setup",
+    "passes": true,
+    "completedAt": "2026-02-21",
+    "summary": "Project scaffolded with TypeScript, Vitest, ESLint, and Prettier. All checks pass (build, lint, test, typecheck).",
+    "filesModified": [
+      "package.json",
+      "tsconfig.json",
+      "vitest.config.ts",
+      "eslint.config.mjs",
+      ".prettierrc",
+      ".prettierignore",
+      ".gitignore",
+      "bun.lock",
+      "src/index.ts",
+      "src/converter.ts",
+      "src/turndown-plugin-gfm.d.ts",
+      "tests/converter.test.ts",
+      "tests/e2e.test.ts",
+      "tests/e2e-setup.test.ts"
+    ],
+    "details": [
+      "TypeScript 5.7 with strict mode, ES2022 target, NodeNext modules",
+      "Vitest 3.0 test runner configured for tests/**/*.test.ts",
+      "ESLint 9 flat config with typescript-eslint and prettier integration",
+      "Prettier configured: no semicolons, single quotes, trailing commas",
+      "Bun package manager with lock file",
+      "Removed unused imports in tests/e2e.test.ts to fix lint errors",
+      "All 19 tests pass (5 unit + 7 e2e + 7 setup e2e)"
+    ]
+  },
+  {
+    "id": "P1",
+    "title": "Core feature",
+    "passes": true,
+    "completedAt": "2026-02-21",
+    "summary": "Full CLI implementation: accepts URLs, fetches pages, converts to markdown via Readability+Turndown, and prints results to stdout. Supports --help/-h, --version/-v, URL normalization, sequential multi-URL processing with --- separators, and proper exit codes.",
+    "filesModified": ["src/index.ts", "tests/e2e.test.ts", "tests/e2e-cli-flows.test.ts"],
+    "details": [
+      "Replaced stub src/index.ts with full CLI (~70 lines): arg parsing, fetchPage helper, sequential URL processing",
+      "Manual process.argv parsing with --help/-h, --version/-v, no-args usage to stderr",
+      "URL normalization: prepends https:// if no protocol specified",
+      "fetchPage() with 30s timeout, User-Agent: site-to-md, uses response.url for redirect handling",
+      "Sequential processing with separator logic (\\n---\\n\\n between outputs)",
+      "Exit 0 if at least one URL succeeds, exit 1 if all fail",
+      "process.stdout.write() used throughout for precise newline control",
+      "Updated existing e2e tests and added 6 new CLI fetch tests in e2e.test.ts",
+      "Added 10 additional e2e tests in e2e-cli-flows.test.ts covering edge cases",
+      "All 35 tests pass (build, typecheck, test, lint)"
+    ]
+  },
+  {
+    "id": "P2",
+    "title": "Secondary feature",
+    "passes": true,
+    "completedAt": "2026-02-21",
+    "summary": "Site crawling via --crawl flag: follows same-origin links up to configurable --depth levels using BFS, with deduplication by resolved URL, fragment stripping, and proper error handling. 70 tests pass.",
+    "filesModified": [
+      "src/crawler.ts",
+      "src/index.ts",
+      "tests/crawler.test.ts",
+      "tests/e2e.test.ts",
+      "tests/e2e-cli-flows.test.ts",
+      "features.json"
+    ],
+    "details": [
+      "New src/crawler.ts module with extractLinks() and crawl() async generator exports",
+      "extractLinks: JSDOM-based link extraction, same-origin filtering, relative URL resolution, fragment stripping, deduplication",
+      "crawl: BFS async generator yielding results level-by-level, visited URL tracking, error yielding without stopping",
+      "CLI --crawl flag and -d/--depth option with validation (--depth requires --crawl, must be non-negative integer)",
+      "Updated USAGE help text with new --crawl and --depth options",
+      "14 unit tests for crawler module (extractLinks + crawl)",
+      "7 new e2e tests for CLI crawl behavior (flag validation, cross-origin filtering, dedup, depth 0, separators)",
+      "4 new crawl flow tests (multi-seed, mixed success, output order)",
+      "9 additional e2e tests for edge cases (short flags, equals form, negative depth, self-links, circular links, depth 2)",
+      "All 70 tests pass (build, typecheck, test, lint)"
+    ]
+  },
+  {
+    "id": "P3",
+    "title": "Save markdown files by domain/path",
+    "passes": true,
+    "completedAt": "2026-02-21",
+    "summary": "Added -o/--output <dir> CLI flag to save converted markdown files to a directory organized as <dir>/<domain>/<path>.md instead of printing to stdout. Includes URL-to-filepath mapping with edge case handling (root URLs, trailing slashes, HTML/HTM extension stripping, port handling, query/fragment stripping), write error handling with continued processing, and 13 new e2e tests.",
+    "filesModified": [
+      "src/writer.ts",
+      "src/index.ts",
+      "tests/writer.test.ts",
+      "tests/e2e-cli-flows.test.ts"
+    ],
+    "details": [
+      "New src/writer.ts module with urlToFilePath() and writeMarkdown() exports",
+      "urlToFilePath: converts URL to filesystem path under outputDir, organized as <dir>/<host>/<path>.md",
+      "Handles root URLs (index.md), trailing slashes (/blog/ → blog/index.md), .html/.htm extension stripping",
+      "Non-default ports use underscore separator (localhost:3000 → localhost_3000)",
+      "Query params and fragments stripped from URL before path generation",
+      "writeMarkdown: creates intermediate directories recursively, writes content with trailing newline",
+      "CLI -o/--output flag with --output= equals form, validation for empty/missing values",
+      "Conditional output: files written to disk when --output set, stdout when not (100% backward compatible)",
+      "Write error handling: try/catch around writeMarkdown, errors to stderr, continues to next URL",
+      "Saved: <path> feedback printed to stderr for each successful write",
+      "13 unit tests for writer module (10 urlToFilePath cases + 3 writeMarkdown cases)",
+      "13 e2e tests covering file paths, directory creation, crawl+output, stderr feedback, exit codes, error handling",
+      "Help text updated with -o/--output option"
+    ]
+  },
+  {
+    "id": "P4",
+    "title": "Save images locally",
+    "passes": true,
+    "completedAt": "2026-02-23",
+    "summary": "Implemented --images flag that downloads images from web pages and saves them locally to _images/{host}/{path} directory structure while updating markdown references to use relative paths. Includes URL extraction, deduplication across pages, query parameter collision handling with MD5 hashing, and graceful error handling for failed downloads.",
+    "filesModified": [
+      "src/images.ts",
+      "src/converter.ts",
+      "src/index.ts",
+      "tests/images.test.ts",
+      "tests/converter.test.ts",
+      "tests/e2e-cli-flows.test.ts"
+    ],
+    "details": [
+      "New src/images.ts module with extractImageUrls, downloadImage, replaceImageUrl, getRelativePath, and imageUrlToFilePath functions",
+      "extractImageUrls: JSDOM-based extraction with relative/protocol-relative URL resolution, data URL filtering, fragment stripping, deduplication",
+      "downloadImage: fetches images with 30s timeout, saves to _images/{host}/{path} structure with MD5 hash suffix for query param collisions",
+      "replaceImageUrl: regex-based replacement of markdown image syntax ![](url) only, preserves regular links",
+      "getRelativePath: calculates relative paths between markdown files and images",
+      "CLI --images flag with validation requiring --output, updated USAGE help text",
+      "Added articleHtml field to ConvertResult interface in converter.ts for image extraction",
+      "downloadedImages Map declared at start of main() for cross-page deduplication",
+      "Image processing orchestration in index.ts: extract, download with dedup, replace URLs, handle errors",
+      "Download failures logged to stderr as warnings, processing continues with original URLs",
+      "20 unit tests in images.test.ts covering all functions with edge cases",
+      "10 E2E tests in e2e-cli-flows.test.ts: validation, downloading, path replacement, error handling, deduplication, URL variations",
+      "All 128 tests passing (build, typecheck, test, lint)"
+    ]
+  }
+]

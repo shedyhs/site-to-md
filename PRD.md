@@ -45,3 +45,12 @@ One or two sentences describing the proposed solution.
 - [x] Add -o/--output flag to save files to directory organized by domain/path
 - [x] URL-to-filepath mapping with proper edge case handling
 - [x] Write error handling with continued processing
+
+### [P4] Save images locally
+- [x] Add --images flag to download images locally (requires --output)
+- [x] Extract image URLs from article HTML and resolve relative/protocol-relative URLs
+- [x] Download images to _images/{host}/{path} directory structure
+- [x] Replace markdown image URLs with relative paths to local files
+- [x] Handle query parameter collisions with MD5 hashing
+- [x] Deduplicate images across multiple pages
+- [x] Graceful error handling for failed downloads with continued processing
