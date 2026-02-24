@@ -6,6 +6,7 @@ import { gfm } from 'turndown-plugin-gfm'
 export interface ConvertResult {
   title: string
   markdown: string
+  articleHtml: string
 }
 
 export function convert(html: string, url: string): ConvertResult | null {
@@ -28,5 +29,6 @@ export function convert(html: string, url: string): ConvertResult | null {
   return {
     title: article.title ?? '',
     markdown,
+    articleHtml: article.content,
   }
 }

@@ -242,3 +242,70 @@ describe('crawl', () => {
     expect(urls.filter((u) => u === 'https://example.com/shared')).toHaveLength(1)
   })
 })
+
+describe('crawl normalizeUrl behavior', () => {
+  it('deduplicates URLs differing only by fragment', async () => {
+    const visited: string[] = []
+    const mockFetch = vi.fn().mockImplementation(async (url: string) => {
+      visited.push(url)
+      if (url.includes('page')) {
+        return {
+          html: `<article>
+            <a href="#section1">Section 1</a>
+            <a href="#section2">Section 2</a>
+            <a href="/page#section3">Self with fragment</a>
+          </article>`,
+          url,
+        }
+      }
+      return { html: '<article>Empty</article>', url }
+    })
+
+    const results = []
+    for await (const result of crawl(['https://site.com/page'], {
+      depth: 1,
+      fetchPage: mockFetch,
+    })) {
+      results.push(result)
+    }
+
+    // Should only fetch /page once despite multiple fragment links
+    expect(mockFetch).toHaveBeenCalledTimes(1)
+  })
+
+  // VALIDATION-B ISSUE #3: Use truly malformed URLs that throw in URL constructor
+  it('handles malformed URLs gracefully via catch block', async () => {
+    const mockFetch = vi.fn().mockResolvedValue({
+      html: `<article>
+        <a href="http://[invalid">Unbalanced bracket</a>
+        <a href="://missing-protocol">Missing protocol</a>
+        <a href="/valid">Valid link</a>
+      </article>`,
+      url: 'https://site.com/',
+    })
+
+    const results = []
+    // Should not throw even with malformed URLs in the page
+    for await (const result of crawl(['https://site.com/'], { depth: 1, fetchPage: mockFetch })) {
+      results.push(result)
+    }
+
+    // Should process without crashing
+    expect(results.length).toBeGreaterThan(0)
+    // Should have fetched the seed URL
+    expect(mockFetch).toHaveBeenCalledWith('https://site.com/')
+  })
+
+  it('handles invalid seed URL gracefully', async () => {
+    const mockFetch = vi.fn().mockRejectedValue(new Error('Invalid URL'))
+
+    const results = []
+    for await (const result of crawl(['not-a-valid-url'], { depth: 0, fetchPage: mockFetch })) {
+      results.push(result)
+    }
+
+    // Should yield error result, not crash
+    expect(results.length).toBe(1)
+    expect(results[0].error).toBeDefined()
+  })
+})

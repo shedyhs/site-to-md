@@ -3,6 +3,7 @@ import { createRequire } from 'node:module'
 import { convert } from './converter.js'
 import { crawl } from './crawler.js'
 import { urlToFilePath, writeMarkdown } from './writer.js'
+import { extractImageUrls, downloadImage, replaceImageUrl, getRelativePath } from './images.js'
 
 const require = createRequire(import.meta.url)
 const { version } = require('../package.json') as { version: string }
@@ -17,6 +18,7 @@ Options:
   --crawl              Follow links on fetched pages (same-origin only)
   -d, --depth <n>      Max crawl depth (default: 1, requires --crawl)
   -o, --output <dir>   Save markdown files to directory (organized by domain/path)
+  --images             Download images locally (requires --output)
 `
 
 async function fetchPage(url: string): Promise<{ html: string; url: string }> {
@@ -48,6 +50,7 @@ async function main() {
   let doCrawl = false
   let depth = 1
   let outputDir: string | undefined
+  let downloadImages = false
   const urls: string[] = []
 
   for (let i = 0; i < args.length; i++) {
@@ -82,6 +85,8 @@ async function main() {
         process.exit(1)
       }
       outputDir = raw
+    } else if (arg === '--images') {
+      downloadImages = true
     } else {
       urls.push(arg)
     }
@@ -90,6 +95,12 @@ async function main() {
   // Validate: --depth requires --crawl
   if (!doCrawl && args.some((a) => a === '--depth' || a === '-d' || a.startsWith('--depth='))) {
     process.stderr.write(`Error: --depth requires --crawl\n`)
+    process.exit(1)
+  }
+
+  // Validate: --images requires --output
+  if (downloadImages && !outputDir) {
+    process.stderr.write('Error: --images requires --output\n')
     process.exit(1)
   }
 
@@ -102,6 +113,8 @@ async function main() {
     url.startsWith('http://') || url.startsWith('https://') ? url : `https://${url}`,
   )
 
+  const downloadedImages = new Map<string, string>() // url → localFilePath
+
   let firstOutput = true
   let anySucceeded = false
 
@@ -112,10 +125,38 @@ async function main() {
         continue
       }
 
-      const converted = convert(result.html, result.url)
+      let converted = convert(result.html, result.url)
       if (converted === null) {
         process.stderr.write(`Warning: ${result.url}: could not extract article\n`)
         continue
+      }
+
+      if (downloadImages && converted) {
+        let markdown = converted.markdown
+        const imageUrls = extractImageUrls(converted.articleHtml, result.url)
+        const mdFilePath = urlToFilePath(result.url, outputDir!)
+
+        for (const imageUrl of imageUrls) {
+          let localPath: string
+
+          if (downloadedImages.has(imageUrl)) {
+            localPath = downloadedImages.get(imageUrl)!
+          } else {
+            try {
+              localPath = await downloadImage(imageUrl, outputDir!)
+              downloadedImages.set(imageUrl, localPath)
+            } catch (err) {
+              const message = err instanceof Error ? err.message : String(err)
+              process.stderr.write(`Warning: Failed to download ${imageUrl}: ${message}\n`)
+              continue // Keep original URL in markdown
+            }
+          }
+
+          const relativePath = getRelativePath(mdFilePath, localPath)
+          markdown = replaceImageUrl(markdown, imageUrl, relativePath)
+        }
+
+        converted = { ...converted, markdown }
       }
 
       if (outputDir !== undefined) {
@@ -150,10 +191,38 @@ async function main() {
         continue
       }
 
-      const result = convert(html, finalUrl)
+      let result = convert(html, finalUrl)
       if (result === null) {
         process.stderr.write(`Warning: ${url}: could not extract article\n`)
         continue
+      }
+
+      if (downloadImages && result) {
+        let markdown = result.markdown
+        const imageUrls = extractImageUrls(result.articleHtml, finalUrl)
+        const mdFilePath = urlToFilePath(finalUrl, outputDir!)
+
+        for (const imageUrl of imageUrls) {
+          let localPath: string
+
+          if (downloadedImages.has(imageUrl)) {
+            localPath = downloadedImages.get(imageUrl)!
+          } else {
+            try {
+              localPath = await downloadImage(imageUrl, outputDir!)
+              downloadedImages.set(imageUrl, localPath)
+            } catch (err) {
+              const message = err instanceof Error ? err.message : String(err)
+              process.stderr.write(`Warning: Failed to download ${imageUrl}: ${message}\n`)
+              continue // Keep original URL in markdown
+            }
+          }
+
+          const relativePath = getRelativePath(mdFilePath, localPath)
+          markdown = replaceImageUrl(markdown, imageUrl, relativePath)
+        }
+
+        result = { ...result, markdown }
       }
 
       if (outputDir !== undefined) {

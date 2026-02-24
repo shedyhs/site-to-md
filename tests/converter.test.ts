@@ -76,4 +76,13 @@ describe('convert', () => {
     expect(result!.markdown).toContain('```')
     expect(result!.markdown).toContain('const x = 1')
   })
+
+  it('returns articleHtml alongside markdown', () => {
+    const html =
+      '<html><body><article><h1>Title</h1><p>Content with enough text for Readability.</p></article></body></html>'
+    const result = convert(html, 'https://example.com')
+    expect(result).not.toBeNull()
+    expect(result!.articleHtml).toContain('Title')
+    expect(result!.articleHtml).toContain('Content')
+  })
 })
