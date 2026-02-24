@@ -3,8 +3,9 @@ import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { join } from 'node:path'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
-import { mkdtemp, rm, readFile, mkdir } from 'node:fs/promises'
+import { mkdtemp, rm, readFile, mkdir, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
+import { createHash } from 'node:crypto'
 
 const exec = promisify(execFile)
 const CLI_PATH = join(import.meta.dirname, '..', 'dist', 'index.js')
@@ -789,5 +790,545 @@ describe('E2E: --output flag', () => {
       expect(e.stderr).toContain('Error: could not write')
       expect(e.code).toBe(1)
     }
+  })
+})
+
+describe('E2E: --images flag', () => {
+  let server: ReturnType<typeof createServer>
+  let port: number
+  let tmpDir: string
+
+  beforeAll(async () => {
+    server = createServer((req, res) => {
+      if (req.url === '/page') {
+        res.writeHead(200, { 'Content-Type': 'text/html' })
+        res.end(`<!DOCTYPE html><html><head><title>Test</title></head>
+          <body><article>
+            <h1>Test Article</h1>
+            <p>Content here. More content for Readability to detect this as an article.</p>
+            <img src="http://localhost:${port}/photo.jpg" alt="Photo">
+            <p>More text to ensure article detection works properly with enough content.</p>
+          </article></body></html>`)
+      } else if (req.url === '/page-with-missing-image') {
+        res.writeHead(200, { 'Content-Type': 'text/html' })
+        res.end(`<!DOCTYPE html><html><head><title>Test</title></head>
+          <body><article>
+            <h1>Test Article</h1>
+            <p>Content here. More content for Readability to detect this as an article.</p>
+            <img src="http://localhost:${port}/missing.jpg" alt="Missing">
+            <p>More text to ensure article detection works properly with enough content.</p>
+          </article></body></html>`)
+      } else if (req.url === '/page-with-query-images') {
+        res.writeHead(200, { 'Content-Type': 'text/html' })
+        res.end(`<!DOCTYPE html><html><head><title>Test</title></head>
+          <body><article>
+            <h1>Test Article</h1>
+            <p>Content here. More content for Readability to detect this as an article.</p>
+            <img src="http://localhost:${port}/img.jpg?v=1" alt="V1">
+            <img src="http://localhost:${port}/img.jpg?v=2" alt="V2">
+            <p>More text to ensure article detection works properly with enough content.</p>
+          </article></body></html>`)
+      } else if (req.url === '/photo.jpg') {
+        res.writeHead(200, { 'Content-Type': 'image/jpeg' })
+        res.end(Buffer.from([0xff, 0xd8, 0xff, 0xe0])) // Minimal JPEG header
+      } else if (req.url?.startsWith('/img.jpg?v=')) {
+        res.writeHead(200, { 'Content-Type': 'image/jpeg' })
+        // Return different content for different query params
+        const version = req.url.split('v=')[1]
+        res.end(Buffer.from([0xff, 0xd8, 0xff, parseInt(version, 10)]))
+      } else {
+        res.writeHead(404)
+        res.end()
+      }
+    })
+    await new Promise<void>((r) => server.listen(0, r))
+    port = (server.address() as { port: number }).port
+  })
+
+  afterAll(() => server.close())
+
+  beforeEach(async () => {
+    tmpDir = await mkdtemp(join(tmpdir(), 'site-to-md-images-'))
+  })
+
+  afterEach(async () => {
+    await rm(tmpDir, { recursive: true, force: true })
+  })
+
+  it('requires --output when using --images', async () => {
+    try {
+      await exec('bun', ['run', CLI_PATH, '--images', `http://localhost:${port}/page`])
+      expect.unreachable('should have exited with error')
+    } catch (err: unknown) {
+      const e = err as { stderr: string }
+      expect(e.stderr).toContain('--images requires --output')
+    }
+  })
+
+  it('downloads images to _images directory with port in path', async () => {
+    await exec('bun', ['run', CLI_PATH, '-o', tmpDir, '--images', `http://localhost:${port}/page`])
+    const imgPath = join(tmpDir, '_images', `localhost_${port}`, 'photo.jpg')
+    const fileStat = await stat(imgPath)
+    expect(fileStat.isFile()).toBe(true)
+  })
+
+  it('replaces image URLs with relative paths in markdown', async () => {
+    await exec('bun', ['run', CLI_PATH, '-o', tmpDir, '--images', `http://localhost:${port}/page`])
+    const mdPath = join(tmpDir, `localhost_${port}`, 'page.md')
+    const content = await readFile(mdPath, 'utf-8')
+    expect(content).toContain('![Photo](../_images/')
+    expect(content).not.toContain(`http://localhost:${port}/photo.jpg`)
+  })
+
+  it('continues processing when image download fails (404)', async () => {
+    const { stderr } = await exec('bun', [
+      'run',
+      CLI_PATH,
+      '-o',
+      tmpDir,
+      '--images',
+      `http://localhost:${port}/page-with-missing-image`,
+    ])
+
+    // Verify warning was logged
+    expect(stderr).toContain('Warning: Failed to download')
+    expect(stderr).toContain('missing.jpg')
+
+    // Verify markdown file was still written with original URL
+    const mdPath = join(tmpDir, `localhost_${port}`, 'page-with-missing-image.md')
+    const content = await readFile(mdPath, 'utf-8')
+    expect(content).toContain(`http://localhost:${port}/missing.jpg`) // Original URL preserved
+  })
+
+  it('avoids filename collision when same path has different query params', async () => {
+    await exec('bun', [
+      'run',
+      CLI_PATH,
+      '-o',
+      tmpDir,
+      '--images',
+      `http://localhost:${port}/page-with-query-images`,
+    ])
+
+    // Calculate expected hashes
+    const hash1 = createHash('md5').update('?v=1').digest('hex').slice(0, 8)
+    const hash2 = createHash('md5').update('?v=2').digest('hex').slice(0, 8)
+
+    // Verify both files exist with different hashes
+    const imgPath1 = join(tmpDir, '_images', `localhost_${port}`, `img_${hash1}.jpg`)
+    const imgPath2 = join(tmpDir, '_images', `localhost_${port}`, `img_${hash2}.jpg`)
+
+    const stat1 = await stat(imgPath1)
+    const stat2 = await stat(imgPath2)
+
+    expect(stat1.isFile()).toBe(true)
+    expect(stat2.isFile()).toBe(true)
+
+    // Verify they are different files (different hashes)
+    expect(hash1).not.toBe(hash2)
+  })
+})
+
+describe('E2E: --images with URL variations', () => {
+  let server: ReturnType<typeof createServer>
+  let port: number
+  let tmpDir: string
+
+  beforeAll(async () => {
+    server = createServer((req, res) => {
+      if (req.url === '/page-with-relative-urls') {
+        res.writeHead(200, { 'Content-Type': 'text/html' })
+        res.end(`<!DOCTYPE html><html><head><title>Test</title></head>
+          <body><article>
+            <h1>Relative URLs Test</h1>
+            <p>This article tests various relative image URL formats to ensure they are resolved correctly.</p>
+            <img src="/images/absolute-path.jpg" alt="Absolute path">
+            <img src="images/relative-path.jpg" alt="Relative path">
+            <p>More text to ensure article detection works properly with enough content for Readability algorithm.</p>
+          </article></body></html>`)
+      } else if (req.url === '/page-with-protocol-relative') {
+        res.writeHead(200, { 'Content-Type': 'text/html' })
+        res.end(`<!DOCTYPE html><html><head><title>Test</title></head>
+          <body><article>
+            <h1>Protocol-Relative URLs Test</h1>
+            <p>This article tests protocol-relative URLs (starting with //) to ensure they are handled correctly.</p>
+            <img src="//localhost:${port}/cdn-image.jpg" alt="CDN Image">
+            <p>More text to ensure article detection works properly with enough content for Readability algorithm.</p>
+          </article></body></html>`)
+      } else if (req.url === '/page-with-regular-links') {
+        res.writeHead(200, { 'Content-Type': 'text/html' })
+        res.end(`<!DOCTYPE html><html><head><title>Test</title></head>
+          <body><article>
+            <h1>Regular Links Test</h1>
+            <p>This article has both images and regular links to ensure only images are replaced.</p>
+            <img src="http://localhost:${port}/test-image.jpg" alt="Test Image">
+            <p>Visit <a href="http://localhost:${port}/test-image.jpg">this link</a> for more info.</p>
+            <p>More text to ensure article detection works properly with enough content for Readability algorithm.</p>
+          </article></body></html>`)
+      } else if (req.url === '/images/absolute-path.jpg') {
+        res.writeHead(200, { 'Content-Type': 'image/jpeg' })
+        res.end(Buffer.from([0xff, 0xd8, 0xff, 0xe1]))
+      } else if (req.url === '/images/relative-path.jpg') {
+        res.writeHead(200, { 'Content-Type': 'image/jpeg' })
+        res.end(Buffer.from([0xff, 0xd8, 0xff, 0xe2]))
+      } else if (req.url === '/cdn-image.jpg') {
+        res.writeHead(200, { 'Content-Type': 'image/jpeg' })
+        res.end(Buffer.from([0xff, 0xd8, 0xff, 0xe3]))
+      } else if (req.url === '/test-image.jpg') {
+        res.writeHead(200, { 'Content-Type': 'image/jpeg' })
+        res.end(Buffer.from([0xff, 0xd8, 0xff, 0xe4]))
+      } else {
+        res.writeHead(404)
+        res.end()
+      }
+    })
+    await new Promise<void>((r) => server.listen(0, r))
+    port = (server.address() as { port: number }).port
+  })
+
+  afterAll(() => server.close())
+
+  beforeEach(async () => {
+    tmpDir = await mkdtemp(join(tmpdir(), 'site-to-md-images-urls-'))
+  })
+
+  afterEach(async () => {
+    await rm(tmpDir, { recursive: true, force: true })
+  })
+
+  it('resolves relative image URLs correctly', async () => {
+    await exec('bun', [
+      'run',
+      CLI_PATH,
+      '-o',
+      tmpDir,
+      '--images',
+      `http://localhost:${port}/page-with-relative-urls`,
+    ])
+
+    // Both images should be downloaded
+    const absolutePathImg = join(
+      tmpDir,
+      '_images',
+      `localhost_${port}`,
+      'images',
+      'absolute-path.jpg',
+    )
+    const relativePathImg = join(
+      tmpDir,
+      '_images',
+      `localhost_${port}`,
+      'images',
+      'relative-path.jpg',
+    )
+
+    const stat1 = await stat(absolutePathImg)
+    const stat2 = await stat(relativePathImg)
+
+    expect(stat1.isFile()).toBe(true)
+    expect(stat2.isFile()).toBe(true)
+
+    // Check markdown has relative paths
+    const mdPath = join(tmpDir, `localhost_${port}`, 'page-with-relative-urls.md')
+    const content = await readFile(mdPath, 'utf-8')
+    expect(content).toContain('![Absolute path](../_images/')
+    expect(content).toContain('![Relative path](../_images/')
+    expect(content).not.toContain('http://')
+  })
+
+  it('handles protocol-relative URLs (//domain/path)', async () => {
+    await exec('bun', [
+      'run',
+      CLI_PATH,
+      '-o',
+      tmpDir,
+      '--images',
+      `http://localhost:${port}/page-with-protocol-relative`,
+    ])
+
+    // Image should be downloaded
+    const imgPath = join(tmpDir, '_images', `localhost_${port}`, 'cdn-image.jpg')
+    const fileStat = await stat(imgPath)
+    expect(fileStat.isFile()).toBe(true)
+
+    // Check markdown has relative path
+    const mdPath = join(tmpDir, `localhost_${port}`, 'page-with-protocol-relative.md')
+    const content = await readFile(mdPath, 'utf-8')
+    expect(content).toContain('![CDN Image](../_images/')
+    expect(content).not.toContain('//localhost')
+  })
+
+  it('only replaces image syntax ![](url), not regular links [](url)', async () => {
+    await exec('bun', [
+      'run',
+      CLI_PATH,
+      '-o',
+      tmpDir,
+      '--images',
+      `http://localhost:${port}/page-with-regular-links`,
+    ])
+
+    // Check markdown
+    const mdPath = join(tmpDir, `localhost_${port}`, 'page-with-regular-links.md')
+    const content = await readFile(mdPath, 'utf-8')
+
+    // Image should be replaced
+    expect(content).toContain('![Test Image](../_images/')
+
+    // Regular link should NOT be replaced (should still have the original URL)
+    expect(content).toContain(`[this link](http://localhost:${port}/test-image.jpg)`)
+  })
+})
+
+describe('E2E: fetchPage error handling', () => {
+  let errorServer: ReturnType<typeof createServer>
+  let errorPort: number
+
+  beforeAll(async () => {
+    errorServer = createServer((req, res) => {
+      if (req.url === '/404') {
+        res.writeHead(404)
+        res.end()
+      } else if (req.url === '/500') {
+        res.writeHead(500)
+        res.end()
+      }
+    })
+    await new Promise<void>((resolve) => errorServer.listen(0, resolve))
+    errorPort = (errorServer.address() as { port: number }).port
+  })
+
+  afterAll(() => errorServer.close())
+
+  it('reports HTTP 404 error to stderr', async () => {
+    try {
+      await exec('bun', ['run', CLI_PATH, `http://localhost:${errorPort}/404`])
+      expect.unreachable('should have exited')
+    } catch (err: unknown) {
+      const e = err as { stderr: string; code: number }
+      expect(e.stderr).toContain('HTTP 404')
+      expect(e.code).toBe(1)
+    }
+  })
+
+  it('reports HTTP 500 error to stderr', async () => {
+    try {
+      await exec('bun', ['run', CLI_PATH, `http://localhost:${errorPort}/500`])
+      expect.unreachable('should have exited')
+    } catch (err: unknown) {
+      const e = err as { stderr: string; code: number }
+      expect(e.stderr).toContain('HTTP 500')
+      expect(e.code).toBe(1)
+    }
+  })
+
+  it('reports connection refused error', async () => {
+    try {
+      await exec('bun', ['run', CLI_PATH, 'http://localhost:59999/page'])
+      expect.unreachable('should have exited')
+    } catch (err: unknown) {
+      const e = err as { stderr: string; code: number }
+      expect(e.stderr).toMatch(/error|failed|refused/i)
+      expect(e.code).toBe(1)
+    }
+  })
+})
+
+describe('E2E: CLI validation edge cases', () => {
+  let server: ReturnType<typeof createServer>
+  let port: number
+  let tmpDir: string
+
+  beforeAll(async () => {
+    server = createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/html' })
+      res.end(`<!DOCTYPE html><html><head><title>Test</title></head>
+        <body><article>
+          <h1>Test Article</h1>
+          <p>Content here. More content for Readability to detect this as an article.</p>
+          <p>More text to ensure article detection works properly with enough content.</p>
+        </article></body></html>`)
+    })
+    await new Promise<void>((resolve) => server.listen(0, resolve))
+    port = (server.address() as { port: number }).port
+  })
+
+  afterAll(() => server.close())
+
+  beforeEach(async () => {
+    tmpDir = await mkdtemp(join(tmpdir(), 'site-to-md-validation-'))
+  })
+
+  afterEach(async () => {
+    await rm(tmpDir, { recursive: true, force: true })
+  })
+
+  it('fails gracefully when --output path is an existing file', async () => {
+    // Create a file where we want a directory
+    const blockingFile = join(tmpDir, 'blocking-file')
+    const { writeFile } = await import('node:fs/promises')
+    await writeFile(blockingFile, 'I am a file')
+
+    try {
+      await exec('bun', ['run', CLI_PATH, `http://localhost:${port}/`, '--output', blockingFile])
+      expect.unreachable('should have exited')
+    } catch (err: unknown) {
+      const e = err as { stderr: string; code: number }
+      // Should report error about path being a file, not a directory
+      expect(e.stderr).toMatch(/error|ENOTDIR|not a directory/i)
+      expect(e.code).toBe(1)
+    }
+  })
+})
+
+describe('E2E: --images with --crawl (deduplication)', () => {
+  let server: ReturnType<typeof createServer>
+  let port: number
+  let tmpDir: string
+  let imageRequestCount: { [key: string]: number }
+
+  const articleHtml = (title: string, bodyId: string, links: string[], imageUrl: string) => {
+    const linkHtml = links.map((href) => `<a href="${href}">${href}</a>`).join('\n  ')
+    return `<!DOCTYPE html>
+<html><head><title>${title}</title></head>
+<body>
+<nav>${linkHtml}</nav>
+<article>
+  <h1>${title}</h1>
+  <p>This is the first paragraph of ${bodyId}. It contains enough text for Mozilla
+  Readability to confidently identify this as article content worth extracting.
+  We need several sentences to make this work reliably across all test cases.</p>
+  <img src="${imageUrl}" alt="Shared Image">
+  <p>Here is a second paragraph with more content. The Readability algorithm looks at
+  the density of text versus HTML tags to determine what constitutes the main article
+  content on a page. Short snippets may not be detected reliably.</p>
+  <p>A third paragraph ensures we have sufficient content density. This article
+  is intentionally verbose to avoid flaky tests caused by Readability returning null.</p>
+</article>
+</body></html>`
+  }
+
+  beforeAll(async () => {
+    imageRequestCount = {}
+
+    server = createServer((req, res) => {
+      const url = req.url ?? '/'
+
+      if (url === '/shared-image.jpg') {
+        // Track how many times this image is requested
+        imageRequestCount[url] = (imageRequestCount[url] || 0) + 1
+        res.writeHead(200, { 'Content-Type': 'image/jpeg' })
+        res.end(Buffer.from([0xff, 0xd8, 0xff, 0xe5]))
+      } else if (url === '/page-a') {
+        res.writeHead(200, { 'Content-Type': 'text/html' })
+        res.end(
+          articleHtml('Page A', 'page-a', ['/page-b'], `http://localhost:${port}/shared-image.jpg`),
+        )
+      } else if (url === '/page-b') {
+        res.writeHead(200, { 'Content-Type': 'text/html' })
+        res.end(
+          articleHtml('Page B', 'page-b', ['/page-c'], `http://localhost:${port}/shared-image.jpg`),
+        )
+      } else if (url === '/page-c') {
+        res.writeHead(200, { 'Content-Type': 'text/html' })
+        res.end(articleHtml('Page C', 'page-c', [], `http://localhost:${port}/shared-image.jpg`))
+      } else if (url === '/cross-origin-seed') {
+        res.writeHead(200, { 'Content-Type': 'text/html' })
+        res.end(
+          articleHtml(
+            'Cross Origin',
+            'cross-origin-seed',
+            [],
+            'https://example.com/external-image.jpg',
+          ),
+        )
+      } else {
+        res.writeHead(404)
+        res.end()
+      }
+    })
+    await new Promise<void>((r) => server.listen(0, r))
+    port = (server.address() as { port: number }).port
+  })
+
+  afterAll(() => server.close())
+
+  beforeEach(async () => {
+    tmpDir = await mkdtemp(join(tmpdir(), 'site-to-md-images-crawl-'))
+    imageRequestCount = {} // Reset counter
+  })
+
+  afterEach(async () => {
+    await rm(tmpDir, { recursive: true, force: true })
+  })
+
+  it('deduplicates images across multiple crawled pages', async () => {
+    await exec('bun', [
+      'run',
+      CLI_PATH,
+      '--crawl',
+      '--depth',
+      '2',
+      '-o',
+      tmpDir,
+      '--images',
+      `http://localhost:${port}/page-a`,
+    ])
+
+    // Verify image was downloaded only once despite appearing on 3 pages
+    expect(imageRequestCount['/shared-image.jpg']).toBe(1)
+
+    // Verify the image file exists
+    const imgPath = join(tmpDir, '_images', `localhost_${port}`, 'shared-image.jpg')
+    const fileStat = await stat(imgPath)
+    expect(fileStat.isFile()).toBe(true)
+
+    // Verify all 3 markdown files reference the same image
+    const pageA = await readFile(join(tmpDir, `localhost_${port}`, 'page-a.md'), 'utf-8')
+    const pageB = await readFile(join(tmpDir, `localhost_${port}`, 'page-b.md'), 'utf-8')
+    const pageC = await readFile(join(tmpDir, `localhost_${port}`, 'page-c.md'), 'utf-8')
+
+    expect(pageA).toContain('![Shared Image](../_images/')
+    expect(pageB).toContain('![Shared Image](../_images/')
+    expect(pageC).toContain('![Shared Image](../_images/')
+  })
+
+  it('handles cross-origin images (external CDN)', async () => {
+    // This test will fail to download because example.com is external
+    // but should handle it gracefully
+    const { stderr } = await exec('bun', [
+      'run',
+      CLI_PATH,
+      '-o',
+      tmpDir,
+      '--images',
+      `http://localhost:${port}/cross-origin-seed`,
+    ])
+
+    // Should log a warning about failed download
+    expect(stderr).toContain('Warning: Failed to download')
+    expect(stderr).toContain('https://example.com/external-image.jpg')
+
+    // Markdown should still be written with original URL
+    const mdPath = join(tmpDir, `localhost_${port}`, 'cross-origin-seed.md')
+    const content = await readFile(mdPath, 'utf-8')
+    expect(content).toContain('https://example.com/external-image.jpg')
+  })
+
+  it('preserves directory structure for nested image paths', async () => {
+    await exec('bun', [
+      'run',
+      CLI_PATH,
+      '--crawl',
+      '-o',
+      tmpDir,
+      '--images',
+      `http://localhost:${port}/page-a`,
+    ])
+
+    // The image path structure should be maintained
+    const imgPath = join(tmpDir, '_images', `localhost_${port}`, 'shared-image.jpg')
+    const fileStat = await stat(imgPath)
+    expect(fileStat.isFile()).toBe(true)
   })
 })

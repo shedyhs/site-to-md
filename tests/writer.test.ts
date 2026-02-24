@@ -86,4 +86,21 @@ describe('writeMarkdown', () => {
     const content = await readFile(filePath, 'utf-8')
     expect(content).toBe('\n')
   })
+
+  it('throws on permission denied (read-only parent)', async () => {
+    const { mkdir, chmod } = await import('node:fs/promises')
+    // Create read-only directory
+    const readOnlyDir = join(tmpDir, 'readonly')
+    await mkdir(readOnlyDir, { mode: 0o444 })
+
+    try {
+      await writeMarkdown(join(readOnlyDir, 'subdir', 'file.md'), 'content')
+      expect.unreachable('should have thrown')
+    } catch (err: unknown) {
+      expect((err as NodeJS.ErrnoException).code).toMatch(/EACCES|EPERM/)
+    } finally {
+      // Restore permissions for cleanup
+      await chmod(readOnlyDir, 0o755)
+    }
+  })
 })
